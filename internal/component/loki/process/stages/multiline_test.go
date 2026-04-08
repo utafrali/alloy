@@ -8,10 +8,12 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/loki/pkg/push"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/alloy/internal/component/common/loki"
+	"github.com/grafana/alloy/internal/featuregate"
 )
 
 func TestMultilineStageProcess(t *testing.T) {
@@ -194,6 +196,242 @@ func TestMultilineStageStartLineFlushedBeforeNew(t *testing.T) {
 	require.Equal(t, lset, out[1].Labels)
 	require.Equal(t, startTs, out[1].Timestamp)
 	require.Equal(t, "continuation line 2", out[1].Line)
+}
+
+// TestMultilineStageMaxWaitTimeMultiStream verifies that the timeout flush only
+// affects streams that have been idle for at least max_wait_time, leaving
+// recently-active streams alone.
+func TestMultilineStageMaxWaitTimeMultiStream(t *testing.T) {
+	mcfg := MultilineConfig{Expression: "^START", MaxWaitTime: 100 * time.Millisecond, TrimNewlines: true}
+	regex, err := validateMultilineConfig(mcfg)
+	require.NoError(t, err)
+
+	stage := &multilineStage{
+		cfg:    mcfg,
+		regex:  regex,
+		logger: log.NewNopLogger(),
+	}
+
+	in := make(chan Entry, 4)
+	out := stage.Run(in)
+
+	mu := new(sync.Mutex)
+	var res []Entry
+	go func() {
+		for e := range out {
+			mu.Lock()
+			res = append(res, e)
+			mu.Unlock()
+		}
+	}()
+
+	go func() {
+		// Stream "idle" accumulates a block and then goes quiet — should be
+		// flushed by the timeout.
+		in <- simpleEntry("START idle", "idle")
+
+		// Stream "active" starts a block around the same time.
+		in <- simpleEntry("START active", "active")
+
+		// After the timeout window, "active" gets a new line — keeping it alive.
+		time.Sleep(80 * time.Millisecond)
+		in <- simpleEntry("continuation active", "active")
+
+		// Wait long enough for the idle stream to time out while active does not.
+		time.Sleep(150 * time.Millisecond)
+
+		close(in)
+	}()
+
+	// Wait for both streams to eventually flush (timeout + close).
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(res) == 2
+	}, 2*time.Second, 20*time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	lines := map[string]bool{}
+	for _, e := range res {
+		lines[e.Line] = true
+	}
+	require.True(t, lines["START idle"], "idle stream should have been flushed by timeout")
+	require.True(t, lines["START active\ncontinuation active"], "active stream should have been flushed on close")
+}
+
+// TestMultilineStagePostTimeoutContinuation verifies the three-phase sequence:
+// (1) start line accumulated, (2) timeout flushes the block, (3) a non-start
+// line arrives and is accumulated as a new block using the preserved
+// startLineEntry, (4) a new start line flushes that block.
+func TestMultilineStagePostTimeoutContinuation(t *testing.T) {
+	mcfg := MultilineConfig{Expression: "^START", MaxWaitTime: 100 * time.Millisecond, TrimNewlines: true}
+	regex, err := validateMultilineConfig(mcfg)
+	require.NoError(t, err)
+
+	stage := &multilineStage{
+		cfg:    mcfg,
+		regex:  regex,
+		logger: log.NewNopLogger(),
+	}
+
+	in := make(chan Entry, 4)
+	out := stage.Run(in)
+
+	mu := new(sync.Mutex)
+	var res []Entry
+	go func() {
+		for e := range out {
+			mu.Lock()
+			res = append(res, e)
+			mu.Unlock()
+		}
+	}()
+
+	go func() {
+		in <- simpleEntry("START first", "label")
+
+		// Let the timeout flush the first block.
+		time.Sleep(150 * time.Millisecond)
+
+		// Non-start line after timeout — accumulated as a new block.
+		in <- simpleEntry("continuation after timeout", "label")
+
+		// New start line should flush the accumulated non-start block, then
+		// begin its own block.
+		in <- simpleEntry("START second", "label")
+
+		close(in)
+	}()
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(res) == 3
+	}, 2*time.Second, 20*time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	require.Equal(t, "START first", res[0].Line)
+	require.Equal(t, "continuation after timeout", res[1].Line)
+	require.Equal(t, "START second", res[2].Line)
+}
+
+// TestMultilineStageMultipleMaxLinesFlushes verifies that startLineEntry is
+// preserved correctly across two consecutive max_lines flushes on the same
+// stream: post-flush continuations should carry the timestamp of the most
+// recent start line, not the current entry.
+func TestMultilineStageMultipleMaxLinesFlushes(t *testing.T) {
+	mcfg := MultilineConfig{
+		Expression:   "^START",
+		MaxLines:     2,
+		MaxWaitTime:  3 * time.Second,
+		TrimNewlines: true,
+	}
+	regex, err := validateMultilineConfig(mcfg)
+	require.NoError(t, err)
+
+	stage := &multilineStage{
+		cfg:    mcfg,
+		regex:  regex,
+		logger: log.NewNopLogger(),
+	}
+
+	startTs := time.Now()
+	lset := model.LabelSet{"value": "label"}
+
+	entry := func(line string, offset time.Duration) Entry {
+		return Entry{
+			Extracted: map[string]any{},
+			Entry:     loki.NewEntry(lset.Clone(), push.Entry{Timestamp: startTs.Add(offset), Line: line}),
+		}
+	}
+
+	out := processEntries(stage,
+		entry("START line 1", 0),
+		entry("continuation 1", time.Second),   // MaxLines=2 reached → flush block 1
+		entry("continuation 2", 2*time.Second), // accumulated into block 2 (no new start)
+		entry("continuation 3", 3*time.Second), // MaxLines=2 reached → flush block 2
+		entry("continuation 4", 4*time.Second), // accumulated into block 3 on close
+	)
+
+	require.Len(t, out, 3)
+
+	// Block 1: two lines, timestamp from START line 1.
+	require.Equal(t, "START line 1\ncontinuation 1", out[0].Line)
+	require.Equal(t, startTs, out[0].Timestamp)
+
+	// Block 2: two lines, timestamp preserved from START line 1 (no new start seen).
+	require.Equal(t, "continuation 2\ncontinuation 3", out[1].Line)
+	require.Equal(t, startTs, out[1].Timestamp)
+
+	// Block 3: one line on close, timestamp preserved from START line 1.
+	require.Equal(t, "continuation 4", out[2].Line)
+	require.Equal(t, startTs, out[2].Timestamp)
+}
+
+var mlBenchTime = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// BenchmarkMultilineStage benchmarks the multiline stage with a realistic
+// stack-trace pattern: 1 firstline ("Date:") followed by 9 continuation lines,
+// cycling continuously. Each input line amortises one-tenth of the flush cost.
+func BenchmarkMultilineStage(b *testing.B) {
+	stages := []StageConfig{
+		{
+			MultilineConfig: &MultilineConfig{
+				Expression:   "^Date:",
+				MaxWaitTime:  3 * time.Second,
+				MaxLines:     128,
+				TrimNewlines: true,
+			},
+		},
+	}
+
+	pl, err := NewPipeline(
+		log.NewNopLogger(),
+		stages,
+		prometheus.NewRegistry(),
+		featuregate.StabilityGenerallyAvailable,
+	)
+	if err != nil {
+		b.Fatalf("NewPipeline: %v", err)
+	}
+
+	in := make(chan Entry)
+	out := pl.Run(in)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range out {
+		}
+	}()
+
+	const linesPerBlock = 10
+	block := make([]Entry, linesPerBlock)
+	block[0] = newEntry(nil, model.LabelSet{"job": "bench"},
+		"Date: Mon, 01 Jan 2024 00:00:00 +0000 error occurred", mlBenchTime)
+	for i := 1; i < linesPerBlock; i++ {
+		block[i] = newEntry(nil, model.LabelSet{"job": "bench"},
+			"\tat com.example.Foo.bar(Foo.java:42)", mlBenchTime)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	i := 0
+	for b.Loop() {
+		e := block[i%linesPerBlock]
+		e.Entry.Labels = e.Entry.Labels.Clone()
+		e.Extracted = make(map[string]any)
+		in <- e
+		i++
+	}
+
+	close(in)
+	<-done
 }
 
 func simpleEntry(line, label string) Entry {

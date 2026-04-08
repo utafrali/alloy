@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-kit/log"
@@ -68,22 +67,18 @@ func validateMultilineConfig(cfg MultilineConfig) (*regexp.Regexp, error) {
 
 // multilineStage matches lines to determine whether the following lines belong to a block and should be collapsed
 type multilineStage struct {
-	logger log.Logger
-	cfg    MultilineConfig
-	regex  *regexp.Regexp
+	logger  log.Logger
+	cfg     MultilineConfig
+	regex   *regexp.Regexp
+	streams map[model.Fingerprint]*multilineState
 }
 
 // multilineState captures the internal state of a running multiline stage.
 type multilineState struct {
-	buffer         *bytes.Buffer // The lines of the current multiline block.
-	startLineEntry Entry         // The entry of the start line of a multiline block.
-	currentLines   uint64        // The number of lines of the current multiline block.
-}
-
-func (s *multilineState) Reset() {
-	// We don't reset startLineEntry here to keep old behaviour.
-	s.buffer.Reset()
-	s.currentLines = 0
+	buffer         bytes.Buffer
+	startLineEntry Entry     // The entry of the start line of a multiline block.
+	currentLines   uint64    // The number of lines of the current multiline block.
+	lastSeen       time.Time
 }
 
 // newMultilineStage creates a MulitlineStage from config
@@ -94,9 +89,10 @@ func newMultilineStage(logger log.Logger, config MultilineConfig) (Stage, error)
 	}
 
 	return &multilineStage{
-		logger: log.With(logger, "component", "stage", "type", "multiline"),
-		cfg:    config,
-		regex:  regex,
+		logger:  log.With(logger, "component", "stage", "type", "multiline"),
+		cfg:     config,
+		regex:   regex,
+		streams: make(map[model.Fingerprint]*multilineState),
 	}, nil
 }
 
@@ -105,95 +101,160 @@ func (m *multilineStage) Run(in chan Entry) chan Entry {
 	go func() {
 		defer close(out)
 
-		streams := make(map[model.Fingerprint]chan Entry)
-		wg := new(sync.WaitGroup)
+		// timer fires at the earliest per-stream deadline (lastSeen + MaxWaitTime).
+		// Start it stopped; it is armed on the first entry that starts a block.
+		timer := time.NewTimer(0)
+		if !timer.Stop() {
+			<-timer.C
+		}
 
-		for e := range in {
-			key := e.Labels.FastFingerprint()
-			s, ok := streams[key]
-			if !ok {
-				// Pass through entries until we hit first start line.
-				if !m.regex.MatchString(e.Line) {
-					level.Debug(m.logger).Log("msg", "pass through entry", "stream", key)
-					out <- e
-					continue
+		// nearestDeadline tracks the earliest active stream deadline so that
+		// the hot path (every incoming entry) can update the timer in O(1)
+		// without scanning all streams. It is reset to zero and rescanned
+		// after a flush, which is rare (once per completed block).
+		var nearestDeadline time.Time
+
+		armTimer := func(deadline time.Time) {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
 				}
-
-				level.Debug(m.logger).Log("msg", "creating new stream", "stream", key)
-				s = make(chan Entry)
-				streams[key] = s
-
-				wg.Add(1)
-				go m.runMultiline(s, out, wg)
 			}
-			level.Debug(m.logger).Log("msg", "pass entry", "stream", key, "line", e.Line)
-			s <- e
+			if d := time.Until(deadline); d > 0 {
+				timer.Reset(d)
+			} else {
+				timer.Reset(0)
+			}
+			nearestDeadline = deadline
 		}
 
-		// Close all streams and wait for them to finish being processed.
-		for _, s := range streams {
-			close(s)
+		// rescanDeadline rescans all active streams to find the new nearest
+		// deadline after a flush removes a stream from contention. Called
+		// infrequently — once per flushed block, not per entry.
+		rescanDeadline := func() {
+			nearestDeadline = time.Time{}
+			for _, state := range m.streams {
+				if state.currentLines > 0 {
+					if dl := state.lastSeen.Add(m.cfg.MaxWaitTime); nearestDeadline.IsZero() || dl.Before(nearestDeadline) {
+						nearestDeadline = dl
+					}
+				}
+			}
+			if nearestDeadline.IsZero() {
+				return // no active streams; leave timer stopped
+			}
+			armTimer(nearestDeadline)
 		}
-		wg.Wait()
+
+		for {
+			select {
+			case e, ok := <-in:
+				if !ok {
+					// Flush all per-stream buffers when the input closes.
+					for _, state := range m.streams {
+						if state.currentLines > 0 {
+							out <- m.flushState(state)
+						}
+					}
+					return
+				}
+				for _, r := range m.processEntry(e) {
+					out <- r
+				}
+				// O(1) hot path: the entry just updated lastSeen for its stream.
+				// If its new deadline is earlier than the current nearest, rearm.
+				if key := e.Labels.FastFingerprint(); m.streams[key] != nil && m.streams[key].currentLines > 0 {
+					if dl := m.streams[key].lastSeen.Add(m.cfg.MaxWaitTime); nearestDeadline.IsZero() || dl.Before(nearestDeadline) {
+						armTimer(dl)
+					}
+				}
+			case <-timer.C:
+				nearestDeadline = time.Time{}
+				// Flush every stream whose deadline has been reached.
+				now := time.Now()
+				for _, state := range m.streams {
+					if state.currentLines > 0 && !state.lastSeen.Add(m.cfg.MaxWaitTime).After(now) {
+						level.Debug(m.logger).Log("msg", fmt.Sprintf("flush multiline block due to %v timeout", m.cfg.MaxWaitTime), "block", state.buffer.String())
+						out <- m.flushState(state)
+					}
+				}
+				rescanDeadline()
+			}
+		}
 	}()
 	return out
 }
 
-func (m *multilineStage) runMultiline(in chan Entry, out chan Entry, wg *sync.WaitGroup) {
-	defer wg.Done()
+// processEntry processes a single entry synchronously, returning any entries
+// ready to emit. Before the first start line is seen for a stream, non-start
+// lines are passed through unchanged. Once a stream is started, all lines are
+// accumulated — mirroring the goroutine behaviour of the original Run.
+func (m *multilineStage) processEntry(e Entry) []Entry {
+	key := e.Labels.FastFingerprint()
+	if m.streams == nil {
+		m.streams = make(map[model.Fingerprint]*multilineState)
+	}
+	state, hasState := m.streams[key]
 
-	state := &multilineState{
-		buffer:       new(bytes.Buffer),
-		currentLines: 0,
+	var out []Entry
+
+	// Lazy max_wait_time: flush stale block before processing new entry.
+	if hasState && state.currentLines > 0 && time.Since(state.lastSeen) >= m.cfg.MaxWaitTime {
+		level.Debug(m.logger).Log("msg", fmt.Sprintf("flush multiline block due to %v timeout", m.cfg.MaxWaitTime), "block", state.buffer.String())
+		out = append(out, m.flushState(state))
 	}
 
-	for {
-		select {
-		case <-time.After(m.cfg.MaxWaitTime):
-			level.Debug(m.logger).Log("msg", fmt.Sprintf("flush multiline block due to %v timeout", m.cfg.MaxWaitTime), "block", state.buffer.String())
-			m.flush(out, state)
-		case e, ok := <-in:
-			level.Debug(m.logger).Log("msg", "processing line", "line", e.Line, "stream", e.Labels.FastFingerprint())
-
-			if !ok {
-				level.Debug(m.logger).Log("msg", "flush multiline block because inbound closed", "block", state.buffer.String(), "stream", e.Labels.FastFingerprint())
-				m.flush(out, state)
-				return
-			}
-
-			isFirstLine := m.regex.MatchString(e.Line)
-			if isFirstLine {
-				level.Debug(m.logger).Log("msg", "flush multiline block because new start line", "block", state.buffer.String(), "stream", e.Labels.FastFingerprint())
-				m.flush(out, state)
-
-				// The start line entry is used to set timestamp and labels in the flush method.
-				// The timestamps for following lines are ignored for now.
-				state.startLineEntry = e
-			}
-
-			// Append block line
-			if state.buffer.Len() > 0 {
-				state.buffer.WriteRune('\n')
-			}
-
-			line := e.Line
-			if m.cfg.TrimNewlines {
-				line = strings.TrimRight(line, "\r\n")
-			}
-			state.buffer.WriteString(line)
-			state.currentLines++
-
-			if state.currentLines == m.cfg.MaxLines {
-				m.flush(out, state)
-			}
+	if !hasState {
+		// Pass through entries until the first start line for this stream.
+		if !m.regex.MatchString(e.Line) {
+			level.Debug(m.logger).Log("msg", "pass through entry", "stream", key)
+			return append(out, e)
 		}
+		state = &multilineState{}
+		m.streams[key] = state
 	}
+
+	// Stream is active. Check for a new start line.
+	isFirstLine := m.regex.MatchString(e.Line)
+	if isFirstLine && state.currentLines > 0 {
+		level.Debug(m.logger).Log("msg", "flush multiline block because new start line", "block", state.buffer.String(), "stream", key)
+		out = append(out, m.flushState(state))
+	}
+	// startLineEntry is only updated on start lines; it is intentionally
+	// preserved across max_lines flushes to match the original behaviour.
+	if isFirstLine {
+		state.startLineEntry = e
+	}
+
+	level.Debug(m.logger).Log("msg", "processing line", "line", e.Line, "stream", key)
+
+	// Append line to buffer.
+	if state.buffer.Len() > 0 {
+		state.buffer.WriteRune('\n')
+	}
+	line := e.Line
+	if m.cfg.TrimNewlines {
+		line = strings.TrimRight(line, "\r\n")
+	}
+	state.buffer.WriteString(line)
+	state.currentLines++
+	state.lastSeen = time.Now()
+
+	if state.currentLines == m.cfg.MaxLines {
+		out = append(out, m.flushState(state))
+	}
+
+	return out
 }
 
-func (m *multilineStage) flush(out chan Entry, s *multilineState) {
+// flushState collapses the accumulated block into a single entry and resets
+// the line counter and buffer. startLineEntry is intentionally not reset so
+// that subsequent lines (before the next start line) inherit its metadata.
+func (m *multilineStage) flushState(s *multilineState) Entry {
 	if s.buffer.Len() == 0 {
 		level.Debug(m.logger).Log("msg", "nothing to flush", "buffer_len", s.buffer.Len())
-		return
+		return s.startLineEntry
 	}
 
 	// copy extracted data.
@@ -210,9 +271,10 @@ func (m *multilineStage) flush(out chan Entry, s *multilineState) {
 		}),
 	}
 
-	s.Reset()
+	s.buffer.Reset()
+	s.currentLines = 0
 
-	out <- collapsed
+	return collapsed
 }
 
 // Cleanup implements Stage.
