@@ -15,6 +15,11 @@ title: prometheus.exporter.oracledb
 The `prometheus.exporter.oracledb` component embeds
 [`oracledb_exporter`](https://github.com/oracle/oracle-db-appdev-monitoring) for collecting statistics from one or more  OracleDB servers.
 
+{{< admonition type="warning" >}}
+Running more than one `prometheus.exporter.oracledb` component in the same Alloy process is not recommended.
+Prefer a single component with multiple `database` blocks if you need to scrape more than one database.
+{{< /admonition >}}
+
 Ensure you have the following:
 
 - Oracle Instant Client Basic installed on the system running {{< param "PRODUCT_NAME" >}}
